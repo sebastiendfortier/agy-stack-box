@@ -2,16 +2,15 @@
 """Deploy the agy-stack-box SSM to the CMDS SSM domain.
 
 The domain root comes from the environment (SSM_DOMAIN_ROOT) — never hardcoded,
-this repo is public. Publishes to <root>/master, creates a dated version dir,
-flips `latest` atomically, prunes old versions (keep 3 by default).
+this repo is public. Installs to <root>/master, creates a dated version dir,
+flips `latest` atomically, and never auto-prunes older versions.
 
 Usage:
-  SSM_DOMAIN_ROOT=/path ssm/deploy_ssm_package.py [--dry-run] [--prune-only]
+  SSM_DOMAIN_ROOT=/path ssm/deploy_ssm_package.py [--dry-run]
 Env:
   SSM_DOMAIN_ROOT    (required) domain directory, e.g. <SSM-DOMAIN-ROOT>
   SSM_DEPLOY_SSH_TARGET (optional) remote user@host; unset = deploy locally
   VERSION            (optional) overrides the version in dist/
-  KEEP_SSM_VERSIONS  (optional, default 3)
 """
 from __future__ import annotations
 
@@ -24,12 +23,9 @@ from pathlib import Path
 
 NAME = "agy-stack-box"
 VERSION = os.environ.get("VERSION", "")
-KEEP = int(os.environ.get("KEEP_SSM_VERSIONS", "3"))
 DOMAIN_ROOT = os.environ.get("SSM_DOMAIN_ROOT", "")
 SSH_TARGET = os.environ.get("SSM_DEPLOY_SSH_TARGET", "")
 
-if KEEP < 1:
-    raise ValueError("KEEP_SSM_VERSIONS must be at least 1")
 if not DOMAIN_ROOT:
     print(
         "error: SSM_DOMAIN_ROOT is not set.\n"
@@ -50,32 +46,6 @@ if not VERSION:
     VERSION = artifacts[-1].name[len(NAME) + 1 : -len("_all.ssm")]
 
 PKG = f"{NAME}_{VERSION}_all"
-
-# Shared by publish and prune-only runs. YYYY.MM.DD dirs sort lexically.
-PRUNE_SNIPPET = r"""
-KEEP={keep}
-PKGNAME={name}
-cd "$DOMAIN_ROOT"
-mapfile -t VERS < <(compgen -G '[0-9][0-9][0-9][0-9]\.[0-9][0-9]\.[0-9][0-9]' | sort -r)
-if [ "${{#VERS[@]}}" -gt "$KEEP" ]; then
-  for old in "${{VERS[@]:$KEEP}}"; do
-    if [ -L latest ] && [ "$(readlink latest)" = "$old" ]; then
-      echo "SSM_PRUNE_SKIP latest=$old"
-      continue
-    fi
-    echo "SSM_PRUNE $old"
-    if [ -d master ]; then
-      ssm uninstall -d "$(cd master && pwd -P)" -p "${{PKGNAME}}_${{old}}_all" 2>/dev/null || true
-      rm -rf "master/${{PKGNAME}}_${{old}}_all"
-    fi
-    rm -f "ssm_packages/${{PKGNAME}}_${{old}}_all.ssm"
-    rm -rf "$old"
-  done
-fi
-echo "SSM_KEEP $(compgen -G '[0-9][0-9][0-9][0-9]\.[0-9][0-9]\.[0-9][0-9]' | sort -r | tr '\n' ' ')"
-""".format(
-    keep=KEEP, name=NAME
-)
 
 
 def run(cmd: list[str] | str, **kw):
@@ -135,10 +105,6 @@ echo "SSM_LATEST_OK $DOMAIN_ROOT/latest -> $VERDIR"
     if dry_run:
         print("--- dry run: local publish script ---")
         print(steps)
-        # Preview exactly what executes after publish: prune runs as a
-        # separate bash -c invocation (same content as the SSH path's tail).
-        print("--- dry run: local prune script (runs after publish) ---")
-        print(f'cd "{DOMAIN_ROOT}"\n{PRUNE_SNIPPET}')
         return
     fd, script = tempfile.mkstemp(suffix=".sh", prefix="agy_stack_publish_")
     os.close(fd)
@@ -154,21 +120,7 @@ echo "SSM_LATEST_OK $DOMAIN_ROOT/latest -> $VERDIR"
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="print the publish script, do not run it")
-    ap.add_argument("--prune-only", action="store_true", help="only prune old dated versions (no publish)")
     args = ap.parse_args()
-
-    if args.prune_only:
-        if SSH_TARGET:
-            ssh_remote(f'#!/bin/bash\nset -e\nDOMAIN_ROOT="{DOMAIN_ROOT}"\n{PRUNE_SNIPPET}\n', args.dry_run)
-        else:
-            local_prune = f'#!/bin/bash\nset -e\nDOMAIN_ROOT="{DOMAIN_ROOT}"\ncd "$DOMAIN_ROOT"\n{PRUNE_SNIPPET}\n'
-            if args.dry_run:
-                print("--- dry run: prune script ---")
-                print(local_prune)
-            else:
-                run(["bash", "-c", local_prune])
-        print("prune completed")
-        return 0
 
     ssm_path = ROOT / "dist" / f"{PKG}.ssm"
     if not ssm_path.exists():
@@ -176,7 +128,7 @@ def main() -> int:
     if not ssm_path.is_file():
         raise FileNotFoundError(ssm_path)
     os.chmod(ssm_path.resolve(), 0o644)
-    print(f"Package {ssm_path.resolve()} (keep last {KEEP})")
+    print(f"Package {ssm_path.resolve()}")
     if SSH_TARGET:
         ssh_remote(
             f"""#!/bin/bash
@@ -200,14 +152,11 @@ ln -sfn "$VERDIR" "${{DOMAIN_ROOT}}/.latest.tmp"
 mv -Tf "${{DOMAIN_ROOT}}/.latest.tmp" "${{DOMAIN_ROOT}}/latest"
 echo "SSM_PUBLISH_OK $DOMAIN_ROOT/$VERDIR"
 echo "SSM_LATEST_OK $DOMAIN_ROOT/latest -> $VERDIR"
-{PRUNE_SNIPPET}
 """,
             args.dry_run,
         )
     else:
         local_publish(ssm_path.resolve(), args.dry_run)
-        if not args.dry_run:
-            run(["bash", "-c", f'cd "{DOMAIN_ROOT}"\n{PRUNE_SNIPPET}'])
     print("deploy completed")
     return 0
 
